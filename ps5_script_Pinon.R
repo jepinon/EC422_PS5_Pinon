@@ -185,6 +185,148 @@ penalized_race("HOUST")
 # Since lasso is ideal for sparse problems like housing starts, where only a few predictors matter, it's penalty on the sum of the absolute value of the parameters produces a more accurate forecast. The ridge model penalizes the sum of the squared parameters, making it better suited for a dense problem with lots of relevant parameters.
 
 
+# Part 3: Trees, Forests, and Boosting: Peak Electricity Demand
+
+# 3.1 The Data
+
+# 3.1a.
+
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,          # peak half-hourly demand (GW)
+            Temp = max(Temperature),           # daily max temperature (C)
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),       # day of the week
+         Lag1 = lag(Peak, 1),                  # yesterday's peak
+         Lag7 = lag(Peak, 7),                  # peak one week ago
+         TempLag1 = lag(Temp, 1)) |>           # yesterday's max temperature
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+
+# 3.1b.
+
+ggplot(elec, aes(Temp, Peak)) +
+  geom_point() +
+  labs(title = "Peak Half-Hourly Demand Over Daily Max Temperature",
+       x = "Daily Max Temperature", y = "Peak Half-Hourly Electricity Demand")
+
+# The relationship is negative from Temp = 10 to Temp = 20, and positive from Temp = 20 onward.
+
+# This shape makes sense with the understanding of 20 degrees Celsius being a reasonably comfortable temperature. If the temperature is lower, then people are using electricity for heating, and if it's higher, people will be using electricity for cooling.
+
+
+# 3.2 Tune Boosting on a Validation Sample
+
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+
+# This code tries 12 different combinations of tuning parameters, and chooses the first one as the most accurate. There does not appear to be any real correlation between tree depth and accuracy, except that the two most accurate trees are very shallow.
+
+
+# 3.3 The Horse Race
+
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+
+# 3.3a.
+
+# The boosting model is the most accurate, with quadratic and forest tied for second, followed by linear, and finally srw.
+
+
+# 3.3b.
+
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+
+# For these five dates in 2014 when the peak was higher than the 2012-13 peak, the forest and boosting forecasts are always lower than the quadratic forecast.
+
+# Trees predict the average of the training observations that land in a leaf, and the forest forecast, and the forest averages those trees, confining the forecast to plateau at the most recent training sample.
+
+# The quadratic forecast does not face this limitation, so it can keep climbing past the forest and the boosting forecasts, resulting in higher and sometimes more accurate forecasts.
+
+
+# 3.4 Feature Engineering: Yesterday's Temperature
+
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+
+# The new feature reduced the quadratic RMSE from 0.337 to 0.272, a 19.3% improvement.
+
+# It also reduced the boosting RMSE from 0.318 to 0.300, a 5.7% improvement.
+
+# The boosting model had previously beat out the quadratic, but now with the new feature, the quadratic model is the more accurate one.
+
+# It's clear here that building a good feature did much more to reduce RMSE and improve accuracy than choosing a more complicated model did.
+
+
+
+
+
+
+
 
 
 
