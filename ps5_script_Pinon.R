@@ -322,16 +322,122 @@ elec_accuracy(elec_fc2)
 # It's clear here that building a good feature did much more to reduce RMSE and improve accuracy than choosing a more complicated model did.
 
 
+# Part 4: Forecasting Recessions at Short and Long Horizons
+
+# 4.1 The Data
+
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
 
 
+# 4.2 The Horse Race at Horizon h
+
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
 
 
+# 4.3 Brier Scores and AUC
+
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+# 4.3a.
+
+# At h = 3, the Brier logit_term predictor works best. At h = 12, the Brier logit_unemp predictor works best.
+
+# The Brier logit_term predictor at h = 3 beats the Brier benchmark at both horizons.
+
+# On a greater horizon of 12 months compared to 3, the logit with unemployment change has more months of unemployment data to work with, offering a better forecast than it could on the 3 month horizon.
 
 
+# 4.3b.
+
+# The random forest loses to logit_both and logit_unemp in the first test, and loses to logit_both and logit_term in the second.
 
 
+# 4.4 A Closer Look at the Short Horizon
+
+# 4.4a.
+
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+# Generally, the probability forecast of recession rises shortly after a recession has already occured. This makes it very difficult to actually see a recession coming using this forecast, without awareness of other relevant indicator variables.
 
 
+# 4.4b.
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+
+# Generally the forecasts seem decently calibrated. They are too low in the third group, with avg_forecast = 0.278 and share_recession = 0.447. In all other groups, they are too high.
 
 
+# 4.4c.
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+
+# 49.1% of the time that a recession is predicted, a recession occurs. 5.82% of the time that a recession does not occur, a recession was predicted.
+
+# If missing a recession is much more costly than a false alarm, then the threshold should be lower than its current 25% level. It would be much better to be too generous in the prediction than let one slip by unanticipated. 
 
