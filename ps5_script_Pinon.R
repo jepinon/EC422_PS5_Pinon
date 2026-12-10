@@ -69,7 +69,7 @@ c(lasso = lam_lasso, ridge = lam_ridge)
 
 # The lasso method chooses a lambda value of 0.0126. The ridge method chooses a lambda value of 0.2868. 
 
-# The validation RMSE is significntly higher when lambda is 0, and when it is 1. For the former, the weak penalty pushes both methods to the OLS estimates. For the latter, the strong penalty pushes both estimates to zero.
+# The validation RMSE is significantly higher when lambda is 0, and when it is 1. For the former, the weak penalty pushes both methods to the OLS estimates. For the latter, the strong penalty pushes both estimates to zero.
 
 
 # 2.3. Which Variables Does the Lasso Select?
